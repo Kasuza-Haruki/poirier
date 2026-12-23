@@ -20,7 +20,10 @@ import {
   OCR_FAIL_COOLDOWN_SEC,
   OcrWorker,
   RENAME_OCR_COOLDOWN_SEC,
-  cleanOcrNickname
+  cleanOcrNickname,
+  computeNickStripHash,
+  hasSelfMentionContradiction,
+  isInvalidDisplayName
 } from "../src/pipeline/ocr-worker.js";
 import { assertValidPluginManifest, loadPluginsFromDir } from "../src/plugins/loader.js";
 import {
@@ -121,6 +124,72 @@ function makeMockJsonResponse(content: string): Response {
     }),
     { status: 200, headers: { "Content-Type": "application/json" } }
   );
+}
+
+interface NickRow {
+  displayName: string;
+  source: string;
+  updatedAt?: number;
+}
+
+function makeNickRepoMock(initial: Array<[string, NickRow]> = []) {
+  const rows = new Map<string, NickRow>(initial);
+  const rank: Record<string, number> = { preview: 1, ocr: 2, nick_ocr: 2, verified: 3 };
+  const writeRow = (
+    groupId: string,
+    sig: string,
+    displayName: string,
+    source: string,
+    nowSec: number,
+    force = false
+  ): void => {
+    const key = `${groupId}\0${sig}`;
+    const cur = rows.get(key);
+    if (cur && !force && (rank[source] ?? 0) < (rank[cur.source] ?? 0)) {
+      return;
+    }
+    rows.set(key, { displayName, source, updatedAt: nowSec });
+  };
+  const setAvatarNickname = vi.fn(writeRow);
+  const setNicknameByStripHash = vi.fn(
+    (groupId: string, stripHash: string, displayName: string, nowSec: number, force = false) => {
+      writeRow(groupId, `nick:${stripHash}`, displayName, "nick_ocr", nowSec, force);
+    }
+  );
+  const hasOtherAvatarSigWithName = vi.fn((groupId: string, sig: string, displayName: string) =>
+    [...rows.entries()].some(([key, row]) => {
+      const prefix = `${groupId}\0`;
+      if (!key.startsWith(prefix)) {
+        return false;
+      }
+      const rowSig = key.slice(prefix.length);
+      return rowSig !== sig && !rowSig.startsWith("nick:") && row.displayName === displayName;
+    })
+  );
+  const getAvatarNickname = vi.fn(
+    (groupId: string, sig: string) => rows.get(`${groupId}\0${sig}`) ?? null
+  );
+  const getNicknameByStripHash = vi.fn(
+    (groupId: string, stripHash: string) => rows.get(`${groupId}\0nick:${stripHash}`) ?? null
+  );
+  const backfillUnknownSender = vi.fn();
+  const messagesRepo = {
+    getAvatarNickname,
+    setAvatarNickname,
+    backfillUnknownSender,
+    getNicknameByStripHash,
+    setNicknameByStripHash,
+    hasOtherAvatarSigWithName
+  } as unknown as MessagesRepo;
+  return {
+    rows,
+    messagesRepo,
+    setAvatarNickname,
+    setNicknameByStripHash,
+    backfillUnknownSender,
+    hasOtherAvatarSigWithName,
+    getNicknameByStripHash
+  };
 }
 
 describe("PluginRegistry", () => {
@@ -610,11 +679,11 @@ describe("OcrWorker", () => {
     expect(failEvt.senderName).toBe("member_renamed");
     expect(failEvt.dedupKey).toBe("test_group|member_renamed|10");
 
-    // 3. Cached ocr name differs from preview name -> rename OCR runs, forces update + sync
+    // 3. Cached ocr name differs from preview name and the strip PNG changed -> rename OCR runs, forces update + sync
     const renameEvt = makeEvent({
       senderName: "member_preview_new",
       avatarSig: "sig-fail",
-      senderNameImgB64: "iVBORw0KGgo=",
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg==",
       dedupKey: "test_group|未知|11"
     });
     await worker.resolveEvent(renameEvt);
@@ -636,12 +705,12 @@ describe("OcrWorker", () => {
       "ocr_rename"
     );
 
-    // 4. Rename cooldown blocks repeat OCR for 300s and keeps cached ocr name
+    // 4. Same strip PNG hash hits the strip cache with 0 LLM calls and keeps the cached ocr name
     now += RENAME_OCR_COOLDOWN_SEC - 1;
     const renameBlocked = makeEvent({
       senderName: "other_preview",
       avatarSig: "sig-fail",
-      senderNameImgB64: "iVBORw0KGgo="
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg=="
     });
     await worker.resolveEvent(renameBlocked);
     expect(fetchFn).toHaveBeenCalledTimes(3);
@@ -714,5 +783,527 @@ describe("OcrWorker", () => {
     expect(worker.getAvatarSig("test_group", `member_${AVATAR_SIG_CACHE_MAX + 4}`)).toBe(
       `sig_${AVATAR_SIG_CACHE_MAX + 4}`
     );
+  });
+
+  it("computes nickname-strip hashes and detects self-mention contradictions", () => {
+    const raw = "iVBORw0KGgoAAAANSUhEUg==";
+    const hash = computeNickStripHash(raw);
+    expect(hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(computeNickStripHash(`data:image/png;base64,${raw}`)).toBe(hash);
+    expect(computeNickStripHash(`  data:image/jpeg;base64,${raw.slice(0, 8)}\n ${raw.slice(8)} `)).toBe(
+      hash
+    );
+    expect(computeNickStripHash("")).toBe("");
+    expect(computeNickStripHash("data:image/png;base64,   ")).toBe("");
+
+    expect(hasSelfMentionContradiction("member_a", ["@member_a"])).toBe(true);
+    expect(hasSelfMentionContradiction("Member_A", [" @member_a "])).toBe(true);
+    expect(hasSelfMentionContradiction("member_a", ["@\u200bmember_a"])).toBe(true);
+    expect(hasSelfMentionContradiction("member_a", ["@member_b"])).toBe(false);
+    expect(hasSelfMentionContradiction("", ["@member_a"])).toBe(false);
+    expect(hasSelfMentionContradiction("member_a", [])).toBe(false);
+    expect(hasSelfMentionContradiction("member_a")).toBe(false);
+
+    expect(isInvalidDisplayName("未知", "test_group")).toBe(true);
+    expect(isInvalidDisplayName("TEST_GROUP", "test_group")).toBe(true);
+    expect(isInvalidDisplayName("member_a", "test_group")).toBe(false);
+  });
+
+  it("overrides poisoned avatar rows with strip OCR and skips unsafe cross-member renames", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => makeMockJsonResponse("member_a"));
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const raw = "iVBORw0KGgoAAAANSUhEUg==";
+    const stripHash = computeNickStripHash(raw);
+
+    // Case 1: another avatar_sig owns the poisoned old name -> skip rename sync.
+    const repo1 = makeNickRepoMock([
+      ["test_group\0sig_bad", { displayName: "member_b", source: "preview" }],
+      ["test_group\0sig_good", { displayName: "member_b", source: "verified" }]
+    ]);
+    const sync1 = vi.fn();
+    const worker1 = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo1.messagesRepo,
+      memoryRepo: {
+        syncMemberWechatName: sync1,
+        listCoreMemories: vi.fn(() => [])
+      } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const evt1 = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_bad:未知",
+      avatarSig: "sig_bad",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|21"
+    });
+    await worker1.resolveEvent(evt1);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(evt1.senderName).toBe("member_a");
+    expect(evt1.senderKey).toBe("sig_bad:member_a");
+    expect(evt1.dedupKey).toBe("test_group|member_a|21");
+    expect(repo1.setAvatarNickname).toHaveBeenLastCalledWith(
+      "test_group",
+      "sig_bad",
+      "member_a",
+      "ocr",
+      now,
+      true
+    );
+    expect(repo1.setNicknameByStripHash).toHaveBeenCalledWith(
+      "test_group",
+      stripHash,
+      "member_a",
+      now
+    );
+    expect(sync1).not.toHaveBeenCalled();
+
+    // Case 2: OCR name already belongs to another member card -> skip cross-member rename sync.
+    const repo2 = makeNickRepoMock([
+      ["test_group\0sig_bad2", { displayName: "member_c", source: "ocr" }]
+    ]);
+    const sync2 = vi.fn();
+    const worker2 = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo2.messagesRepo,
+      memoryRepo: {
+        syncMemberWechatName: sync2,
+        listCoreMemories: vi.fn(() => [{ id: 1, content: "成员[member_a_card]：微信名 member_a" }])
+      } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const evt2 = makeEvent({
+      senderName: "member_c_preview",
+      senderKey: "sig_bad2:member_c_preview",
+      avatarSig: "sig_bad2",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|member_c_preview|22"
+    });
+    await worker2.resolveEvent(evt2);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(evt2.senderName).toBe("member_a");
+    expect(sync2).not.toHaveBeenCalled();
+  });
+
+  it("reuses strip hash cache across sigs, missing sig, and worker restarts without new LLM calls", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => makeMockJsonResponse("member_a"));
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const raw = "iVBORw0KGgoAAAANSUhEUg==";
+    const stripHash = computeNickStripHash(raw);
+    const repo = makeNickRepoMock();
+    const memoryRepo = {
+      syncMemberWechatName: vi.fn(),
+      listCoreMemories: vi.fn(() => [])
+    } as unknown as MemoryRepo;
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+
+    const first = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_a:未知",
+      avatarSig: "sig_a",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|1"
+    });
+    await worker.resolveEvent(first);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(first.senderName).toBe("member_a");
+    expect(repo.setAvatarNickname).toHaveBeenCalledTimes(1);
+    expect(repo.setNicknameByStripHash).toHaveBeenCalledTimes(1);
+
+    // Different avatarSig, same strip PNG -> in-memory strip cache hit, no LLM call.
+    const second = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_b:未知",
+      avatarSig: "sig_b",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|2"
+    });
+    await worker.resolveEvent(second);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(second.senderName).toBe("member_a");
+    expect(second.senderKey).toBe("sig_b:member_a");
+    expect(repo.setAvatarNickname).toHaveBeenLastCalledWith(
+      "test_group",
+      "sig_b",
+      "member_a",
+      "ocr",
+      now
+    );
+
+    // Missing avatarSig -> still resolves from strip cache and fixes the senderKey.
+    const third = makeEvent({
+      senderName: "未知",
+      senderKey: ":未知",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|3"
+    });
+    await worker.resolveEvent(third);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(third.senderName).toBe("member_a");
+    expect(third.senderKey).toBe(":member_a");
+    expect(repo.setAvatarNickname).toHaveBeenCalledTimes(2);
+
+    // Fresh worker (restart) resolves from DB row nick:<hash> with 0 LLM calls.
+    const worker2 = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const fourth = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_c:未知",
+      avatarSig: "sig_c",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|4"
+    });
+    await worker2.resolveEvent(fourth);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fourth.senderName).toBe("member_a");
+    expect(repo.getNicknameByStripHash).toHaveBeenCalledWith("test_group", stripHash);
+    expect(repo.setAvatarNickname).toHaveBeenCalledTimes(3);
+  });
+
+  it("blocks self-mention contradictions for OCR, cached, and preview names", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => makeMockJsonResponse("member_a"));
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const warn = vi.fn();
+    const repo = makeNickRepoMock([
+      ["test_group\0sig_cached", { displayName: "member_a", source: "ocr" }]
+    ]);
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: {
+        syncMemberWechatName: vi.fn(),
+        listCoreMemories: vi.fn(() => [])
+      } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn, info: vi.fn(), error: vi.fn() }
+    });
+
+    const ocrEvt = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_ocr:未知",
+      avatarSig: "sig_ocr",
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg==",
+      mentions: ["@member_a"],
+      dedupKey: "test_group|未知|31"
+    });
+    await worker.resolveEvent(ocrEvt);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(ocrEvt.senderName).toBe("未知");
+    expect(warn).toHaveBeenCalledWith("sender OCR name contradicted self-mention; ignoring");
+
+    const cachedEvt = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_cached:未知",
+      avatarSig: "sig_cached",
+      mentions: ["@member_a"],
+      dedupKey: "test_group|未知|32"
+    });
+    await worker.resolveEvent(cachedEvt);
+    expect(cachedEvt.senderName).toBe("未知");
+
+    const previewEvt = makeEvent({
+      senderName: "member_a",
+      senderKey: "sig_new:member_a",
+      avatarSig: "sig_new",
+      mentions: ["member_a"],
+      dedupKey: "test_group|member_a|33"
+    });
+    await worker.resolveEvent(previewEvt);
+    expect(previewEvt.senderName).toBe("未知");
+    expect(repo.setAvatarNickname).not.toHaveBeenCalledWith(
+      "test_group",
+      "sig_new",
+      "member_a",
+      "preview",
+      now
+    );
+  });
+
+  it("refuses preview cache collisions and sanitizes forbidden incoming names", async () => {
+    const config = makeTestConfig();
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn: vi.fn() });
+    const now = 1_700_000_000;
+    const warn = vi.fn();
+    const repo = makeNickRepoMock([
+      ["test_group\0sig_old", { displayName: "member_x", source: "ocr" }]
+    ]);
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: { syncMemberWechatName: vi.fn() } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn, info: vi.fn(), error: vi.fn() }
+    });
+
+    const collideEvt = makeEvent({
+      senderName: "member_x",
+      senderKey: "sig_new:member_x",
+      avatarSig: "sig_new",
+      dedupKey: "test_group|member_x|41"
+    });
+    await worker.resolveEvent(collideEvt);
+    expect(repo.hasOtherAvatarSigWithName).toHaveBeenCalledWith(
+      "test_group",
+      "sig_new",
+      "member_x"
+    );
+    expect(repo.setAvatarNickname).not.toHaveBeenCalled();
+    expect(repo.backfillUnknownSender).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("refused preview cache collision for avatar sig");
+
+    const groupEvt = makeEvent({
+      senderName: "TEST_GROUP",
+      senderKey: "sig_g:TEST_GROUP",
+      avatarSig: "sig_g",
+      dedupKey: "test_group|未知|42"
+    });
+    await worker.resolveEvent(groupEvt);
+    expect(groupEvt.senderName).toBe("未知");
+    expect(groupEvt.senderKey).toBe("sig_g:未知");
+    expect(repo.setAvatarNickname).not.toHaveBeenCalled();
+    expect(repo.backfillUnknownSender).not.toHaveBeenCalled();
+  });
+
+  it("records strip hash on wxidVerified and ignores forbidden verified names", async () => {
+    const config = makeTestConfig();
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn: vi.fn() });
+    const now = 1_700_000_000;
+    const repo = makeNickRepoMock();
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: { syncMemberWechatName: vi.fn() } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+
+    const raw = "iVBORw0KGgoAAAANSUhEUg==";
+    const verifiedEvt = makeEvent({
+      senderName: "member_verified",
+      senderKey: "sig_v:member_verified",
+      avatarSig: "sig_v",
+      wxidVerified: true,
+      senderNameImgB64: raw
+    });
+    await worker.resolveEvent(verifiedEvt);
+    expect(repo.setAvatarNickname).toHaveBeenCalledWith(
+      "test_group",
+      "sig_v",
+      "member_verified",
+      "verified",
+      now
+    );
+    expect(repo.setNicknameByStripHash).toHaveBeenCalledWith(
+      "test_group",
+      computeNickStripHash(raw),
+      "member_verified",
+      now,
+      true
+    );
+    expect(repo.getNicknameByStripHash("test_group", computeNickStripHash(raw))?.displayName).toBe(
+      "member_verified"
+    );
+
+    const badVerified = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_v2:未知",
+      avatarSig: "sig_v2",
+      wxidVerified: true
+    });
+    await worker.resolveEvent(badVerified);
+    expect(repo.setAvatarNickname).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps verified avatar nickname when strip OCR disagrees", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () =>
+      makeMockJsonResponse("ocr_member")
+    );
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const repo = makeNickRepoMock([
+      ["test_group\0sig_ver", { displayName: "verified_member", source: "verified" }]
+    ]);
+    const sync = vi.fn();
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: {
+        syncMemberWechatName: sync,
+        listCoreMemories: vi.fn(() => [])
+      } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const evt = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_ver:未知",
+      avatarSig: "sig_ver",
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg==",
+      dedupKey: "test_group|未知|51"
+    });
+    await worker.resolveEvent(evt);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(evt.senderName).toBe("verified_member");
+    expect(evt.senderKey).toBe("sig_ver:verified_member");
+    expect(evt.dedupKey).toBe("test_group|verified_member|51");
+    expect(repo.rows.get("test_group\0sig_ver")).toMatchObject({
+      displayName: "verified_member",
+      source: "verified"
+    });
+    expect(repo.setAvatarNickname).not.toHaveBeenCalled();
+    expect(repo.backfillUnknownSender).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes no-sig forbidden names and rewrites anonymous senderKey after strip resolution", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => makeMockJsonResponse("member_a"));
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const repo = makeNickRepoMock();
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: { syncMemberWechatName: vi.fn() } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+
+    const noStrip = makeEvent({
+      senderName: "test_group",
+      senderKey: ":test_group",
+      dedupKey: "test_group|未知|61"
+    });
+    await worker.resolveEvent(noStrip);
+    expect(noStrip.senderName).toBe("未知");
+    expect(noStrip.senderKey).toBe(":未知");
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const withStrip = makeEvent({
+      senderName: "test_group",
+      senderKey: ":test_group",
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg==",
+      dedupKey: "test_group|未知|62"
+    });
+    await worker.resolveEvent(withStrip);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(withStrip.senderName).toBe("member_a");
+    expect(withStrip.senderKey).toBe(":member_a");
+    expect(withStrip.dedupKey).toBe("test_group|member_a|62");
+  });
+
+  it("does not persist OCR or strip rows for wxidVerified events with forbidden senderName", async () => {
+    const config = makeTestConfig();
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => makeMockJsonResponse("member_a"));
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const repo = makeNickRepoMock();
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: { syncMemberWechatName: vi.fn() } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const evt = makeEvent({
+      senderName: "test_group",
+      senderKey: "sig_fv:test_group",
+      avatarSig: "sig_fv",
+      wxidVerified: true,
+      senderNameImgB64: "iVBORw0KGgoAAAANSUhEUg=="
+    });
+    await worker.resolveEvent(evt);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(repo.setAvatarNickname).not.toHaveBeenCalled();
+    expect(repo.setNicknameByStripHash).not.toHaveBeenCalled();
+    expect(repo.rows.size).toBe(0);
+  });
+
+  it("persists each distinct sig for concurrent coalesced strip OCR requests", async () => {
+    const config = makeTestConfig();
+    let releaseFetch!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const fetchFn = vi.fn<typeof globalThis.fetch>(async () => {
+      await gate;
+      return makeMockJsonResponse("member_a");
+    });
+    const llmClient = new MagpieLlmClient({ config, apiKey: "test-key", fetchFn });
+    const now = 1_700_000_000;
+    const repo = makeNickRepoMock();
+    const worker = new OcrWorker({
+      llmClient,
+      config,
+      messagesRepo: repo.messagesRepo,
+      memoryRepo: {
+        syncMemberWechatName: vi.fn(),
+        listCoreMemories: vi.fn(() => [])
+      } as unknown as MemoryRepo,
+      clockSec: () => now,
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
+    });
+    const raw = "iVBORw0KGgoAAAANSUhEUg==";
+    const e1 = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_c1:未知",
+      avatarSig: "sig_c1",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|71"
+    });
+    const e2 = makeEvent({
+      senderName: "未知",
+      senderKey: "sig_c2:未知",
+      avatarSig: "sig_c2",
+      senderNameImgB64: raw,
+      dedupKey: "test_group|未知|72"
+    });
+    const p1 = worker.resolveEvent(e1);
+    const p2 = worker.resolveEvent(e2);
+    releaseFetch();
+    await Promise.all([p1, p2]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(e1.senderName).toBe("member_a");
+    expect(e2.senderName).toBe("member_a");
+    expect(repo.rows.get("test_group\0sig_c1")).toMatchObject({
+      displayName: "member_a",
+      source: "ocr"
+    });
+    expect(repo.rows.get("test_group\0sig_c2")).toMatchObject({
+      displayName: "member_a",
+      source: "ocr"
+    });
+    expect(repo.setAvatarNickname).toHaveBeenCalledTimes(2);
+    expect(repo.backfillUnknownSender).toHaveBeenCalledTimes(2);
   });
 });

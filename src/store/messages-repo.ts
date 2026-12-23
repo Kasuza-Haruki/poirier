@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SqliteDatabase } from "./db.js";
-import { getDotEquivalents, isDotEquivalent } from "./roster.js";
+import { getDotEquivalents, isDotEquivalent, stripZeroWidth } from "./roster.js";
 import { buildFtsQuery, tokenizeText } from "./tokenizer.js";
 
 const TEXT_DEDUP_TTL_SEC = 300;
@@ -9,8 +9,21 @@ const RECENCY_HALF_LIFE_SEC = 30 * 86400;
 const NICKNAME_SOURCE_RANK: Record<string, number> = {
   preview: 1,
   ocr: 2,
+  nick_ocr: 2,
   verified: 3
 };
+
+const FORBIDDEN_NICKNAMES: ReadonlySet<string> = new Set(["", "未知", "群成员", "我"]);
+
+/** True when a display name must never be cached or backfilled as a sender identity. */
+export function isForbiddenNickname(displayName: string, groupId: string): boolean {
+  const name = stripZeroWidth(displayName || "");
+  if (FORBIDDEN_NICKNAMES.has(name)) {
+    return true;
+  }
+  const gid = stripZeroWidth(groupId || "");
+  return gid.length > 0 && name.toLowerCase() === gid.toLowerCase();
+}
 
 export class AliasConflictError extends Error {
   public readonly alias: string;
@@ -637,7 +650,7 @@ export class MessagesRepo {
     force = false
   ): void {
     const name = displayName.trim();
-    if (!groupId || !avatarSig || !name || name === "未知") {
+    if (!groupId || !avatarSig || isForbiddenNickname(name, groupId)) {
       return;
     }
     const newRank = NICKNAME_SOURCE_RANK[source] ?? 0;
@@ -671,7 +684,7 @@ export class MessagesRepo {
     sinceTs: number
   ): number {
     const name = displayName.trim();
-    if (!groupId || !avatarSig || !name || name === "未知") {
+    if (!groupId || !avatarSig || isForbiddenNickname(name, groupId)) {
       return 0;
     }
     const senderTokens = tokenizeText(name);
@@ -690,6 +703,51 @@ export class MessagesRepo {
         Math.trunc(sinceTs)
       );
     return info.changes;
+  }
+
+  public getNicknameByStripHash(
+    groupId: string,
+    stripHash: string
+  ): AvatarNicknameRecord | null {
+    if (!stripHash) {
+      return null;
+    }
+    return this.getAvatarNickname(groupId, `nick:${stripHash}`);
+  }
+
+  public setNicknameByStripHash(
+    groupId: string,
+    stripHash: string,
+    displayName: string,
+    nowSec: number,
+    force = false
+  ): void {
+    if (!stripHash) {
+      return;
+    }
+    this.setAvatarNickname(groupId, `nick:${stripHash}`, displayName, "nick_ocr", nowSec, force);
+  }
+
+  public hasOtherAvatarSigWithName(
+    groupId: string,
+    avatarSig: string,
+    displayName: string
+  ): boolean {
+    if (!groupId || !avatarSig) {
+      return false;
+    }
+    const name = displayName.trim();
+    if (isForbiddenNickname(name, groupId)) {
+      return false;
+    }
+    const row = this.db
+      .prepare<[string, string, string], { present: number }>(
+        `SELECT 1 AS present FROM avatar_nicknames
+         WHERE group_id = ? AND display_name = ? AND avatar_sig <> ? AND avatar_sig NOT LIKE 'nick:%'
+         LIMIT 1`
+      )
+      .get(groupId, name, avatarSig);
+    return row !== undefined;
   }
 
   public addForkEvent(

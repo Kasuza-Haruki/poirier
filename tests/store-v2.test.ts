@@ -17,7 +17,11 @@ import {
   jaccardSimilarity,
   normalizeMemoryText
 } from "../src/store/memory-repo.js";
-import { AliasConflictError, MessagesRepo } from "../src/store/messages-repo.js";
+import {
+  AliasConflictError,
+  MessagesRepo,
+  isForbiddenNickname
+} from "../src/store/messages-repo.js";
 import { MemberRoster, parseMemberMemoryLine, stripZeroWidth } from "../src/store/roster.js";
 import { buildFtsQuery, tokenizeText } from "../src/store/tokenizer.js";
 
@@ -643,6 +647,76 @@ describe("MessagesRepo", () => {
     expect(repo.deleteAlias("g1", "u2", "alpha")).toBe(false);
     expect(repo.deleteAlias("g1", "u1", "alpha")).toBe(true);
     expect(repo.listAliases("g1", "u1")).toHaveLength(0);
+  });
+
+  it("rejects forbidden nicknames, ranks nick_ocr, and detects multi-sig collisions", () => {
+    for (const bad of ["", "  ", "未知", "群成员", "我", "G1", " g1 ", "\u200b未知"]) {
+      expect(isForbiddenNickname(bad, "g1")).toBe(true);
+      repo.setAvatarNickname("g1", "av_bad", bad, "verified", BASE_TS);
+      expect(repo.getAvatarNickname("g1", "av_bad")).toBeNull();
+    }
+    expect(isForbiddenNickname("member_a", "g1")).toBe(false);
+
+    repo.insertMessage({
+      groupId: "g1",
+      senderKey: "av_bad:未知",
+      senderName: "未知",
+      content: "forbidden backfill target",
+      ts: BASE_TS,
+      dedupKey: "forbidden-backfill"
+    });
+    expect(repo.backfillUnknownSender("g1", "av_bad", "群成员", 0)).toBe(0);
+    expect(repo.backfillUnknownSender("g1", "av_bad", "g1", 0)).toBe(0);
+    expect(repo.backfillUnknownSender("g1", "av_bad", "未知", 0)).toBe(0);
+    expect(repo.backfillUnknownSender("g1", "av_bad", "member_ok", 0)).toBe(1);
+
+    // nick_ocr (rank 2) beats preview (rank 1) but does not overwrite verified (rank 3) without force.
+    repo.setAvatarNickname("g1", "av_rank", "preview_name", "preview", BASE_TS);
+    repo.setAvatarNickname("g1", "av_rank", "nick_name", "nick_ocr", BASE_TS + 1);
+    expect(repo.getAvatarNickname("g1", "av_rank")).toMatchObject({
+      displayName: "nick_name",
+      source: "nick_ocr"
+    });
+    repo.setAvatarNickname("g1", "av_rank", "preview_late", "preview", BASE_TS + 2);
+    expect(repo.getAvatarNickname("g1", "av_rank")?.displayName).toBe("nick_name");
+    repo.setAvatarNickname("g1", "av_rank", "verified_name", "verified", BASE_TS + 3);
+    repo.setAvatarNickname("g1", "av_rank", "nick_stale", "nick_ocr", BASE_TS + 4);
+    expect(repo.getAvatarNickname("g1", "av_rank")).toMatchObject({
+      displayName: "verified_name",
+      source: "verified"
+    });
+    repo.setAvatarNickname("g1", "av_rank", "nick_forced", "nick_ocr", BASE_TS + 5, true);
+    expect(repo.getAvatarNickname("g1", "av_rank")?.displayName).toBe("nick_forced");
+
+    // Strip-hash helpers round-trip through avatar_sig = nick:<hash> with source nick_ocr.
+    repo.setNicknameByStripHash("g1", "abc123", "strip_name", BASE_TS);
+    expect(repo.getNicknameByStripHash("g1", "abc123")).toMatchObject({
+      displayName: "strip_name",
+      source: "nick_ocr",
+      updatedAt: BASE_TS
+    });
+    repo.setNicknameByStripHash("g1", "abc123", "strip_name_2", BASE_TS + 1);
+    expect(repo.getNicknameByStripHash("g1", "abc123")?.displayName).toBe("strip_name_2");
+    repo.setAvatarNickname("g1", "nick:abc123", "verified_strip", "verified", BASE_TS + 2);
+    repo.setNicknameByStripHash("g1", "abc123", "strip_stale", BASE_TS + 3);
+    expect(repo.getNicknameByStripHash("g1", "abc123")).toMatchObject({
+      displayName: "verified_strip",
+      source: "verified"
+    });
+    repo.setNicknameByStripHash("g1", "abc123", "strip_forced", BASE_TS + 4, true);
+    expect(repo.getNicknameByStripHash("g1", "abc123")?.displayName).toBe("strip_forced");
+    expect(repo.getNicknameByStripHash("g1", "")).toBeNull();
+    repo.setNicknameByStripHash("g1", "", "ignored_name", BASE_TS);
+    expect(repo.getNicknameByStripHash("g1", "")).toBeNull();
+
+    // Multi-sig collision check ignores the queried sig and nick:% rows.
+    repo.setAvatarNickname("g1", "av_a", "shared_name", "ocr", BASE_TS);
+    expect(repo.hasOtherAvatarSigWithName("g1", "av_b", "shared_name")).toBe(true);
+    expect(repo.hasOtherAvatarSigWithName("g1", "av_a", "shared_name")).toBe(false);
+    expect(repo.hasOtherAvatarSigWithName("g1", "av_x", "strip_forced")).toBe(false);
+    expect(repo.hasOtherAvatarSigWithName("g1", "av_x", "未知")).toBe(false);
+    expect(repo.hasOtherAvatarSigWithName("g1", "", "shared_name")).toBe(false);
+    expect(repo.hasOtherAvatarSigWithName("g1", "av_x", "g1")).toBe(false);
   });
 });
 
