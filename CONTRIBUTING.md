@@ -50,18 +50,31 @@
 - [ ] 测试夹具只使用合成数据与示例域名。
 - [ ] 文档与注释中没有真实用户信息或内部运维细节。
 
-## 4. GitHub Actions CI/CD 规划
+## 4. GitHub Actions CI/CD
+
+当前工作流为 `.github/workflows/ci.yml`，在 `push` 到 `main` 和所有 PR 上运行：
+
+| 作业 | 内容 |
+| --- | --- |
+| `build-and-test` | `pnpm install --frozen-lockfile`、`pnpm typecheck`、`pnpm build`、`node dist/index.js --check-config --config config.example.yaml`、`pnpm test:coverage`，并发布覆盖率摘要 |
+| `security` | 禁止文件守卫、Gitleaks 密钥扫描（规则见 `.gitleaks.toml`）、`pnpm audit --prod --audit-level=high` |
+| `hygiene` | `scripts/*.sh` 语法检查、PR 标题 Conventional Commits 检查 |
+
+约定：
+
+- 覆盖率阈值：statements `80%`、branches `70%`、functions `85%`、lines `80%`。本地运行 `pnpm test:coverage` 即可验证。
+- Gitleaks 使用默认规则。`.gitleaks.toml` 只允许 `tests/*.test.ts` 中的合成假密钥夹具，不跳过 `tests/`，也不削弱其他位置的扫描。
+- `pnpm audit` 当前因上游 `sharp` 与 `zod` 公告而失败，该步骤设为非阻塞警告。上游依赖升级在独立 PR 中处理。
+- PR 标题必须符合 Conventional Commits：`type(scope)!: 描述`。允许的 `type` 为 `feat`、`fix`、`docs`、`style`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`revert`。
+- 分支保护可绑定必选状态检查：`build-and-test`、`security`、`hygiene`。
 
 计划中的工作流：
 
 | 工作流 | 触发条件 | 步骤 |
 | --- | --- | --- |
-| `ci.yml` | `push` 到 `main`、所有 PR | 安装依赖、`pnpm typecheck`、`pnpm build`、`pnpm test`、覆盖率报告 |
 | `release.yml` | 推送 `v*` 标签 | 校验 `changelog.yaml`、构建产物、生成 GitHub Release |
 
 后续可补充：
 
 - 多平台（Linux / Windows）测试矩阵。
-- 覆盖率阈值门禁。
-- 依赖更新与安全扫描。
 - 文档链接检查。

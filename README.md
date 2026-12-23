@@ -6,6 +6,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Vitest](https://img.shields.io/badge/Tested%20with-Vitest-6E9F18?logo=vitest&logoColor=white)](https://vitest.dev/)
+[![CI](https://github.com/Kasuza-Haruki/poirier/actions/workflows/ci.yml/badge.svg)](https://github.com/Kasuza-Haruki/poirier/actions/workflows/ci.yml)
 
 **Poirier** 是法语里的“梨树”，也是本项目的名字。它是一套用 TypeScript 写的微信群聊 Agent 内核，目前为 **梨🐱** 提供动力。
 

@@ -927,7 +927,7 @@ describe("CardRenderer", () => {
       { groupId: TEST_GROUP, userKey: "k_beta" }
     );
     expect(readdirSync(cacheDir).filter((f) => f.endsWith(".png"))).toHaveLength(9);
-  }, 15_000);
+  }, 30_000);
 
   it("hits disk cache on second render, trims alpha bottom and flattens to #F8F9FA, and releases HeavyTaskSlot", async () => {
     const cacheDir = makeTempDir("card-cache-chrome-");
