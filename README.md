@@ -19,7 +19,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="Poirier (梨🐱) 系统架构总览" src="docs/assets/architecture-light.svg">
+  <img alt="Poirier (梨🐱) 系统架构总览" src="docs/assets/architecture-light.svg" width="100%">
 </picture>
 
 消息经外部微信驱动进入持久化收件箱与 4-Lane 路由，T1/T2 依托 4-Zone 前缀缓存与 SQLite 混合记忆推理，T3 在 `bwrap` 沙箱隔离执行，所有回复统一经 Outbound Gateway 限流与净化后出站。
