@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import type { BotConfig } from "../config.js";
 import type { DriverEvent } from "../driver/contract.js";
 import type { MagpieLlmClient } from "../llm/client.js";
 import { splitGraphemes } from "../llm/text.js";
 import type { MemoryRepo } from "../store/memory-repo.js";
-import type { MessagesRepo } from "../store/messages-repo.js";
+import { isForbiddenNickname, type AvatarNicknameRecord, type MessagesRepo } from "../store/messages-repo.js";
+import { MemberRoster, stripZeroWidth } from "../store/roster.js";
 
 export const AVATAR_SIG_CACHE_MAX = 500;
 export const OCR_FAIL_COOLDOWN_SEC = 120;
@@ -100,10 +102,56 @@ export function cleanOcrNickname(raw: string): string | null {
   return name;
 }
 
-function applyResolvedName(event: DriverEvent, resolved: string): void {
+const DATA_URL_PREFIX_RE = /^data:image\/[^;,]*;base64,/i;
+
+/** SHA-256 prefix (16 lowercase hex chars) of the cleaned nickname-strip PNG base64. */
+export function computeNickStripHash(imgB64: string): string {
+  if (!imgB64) {
+    return "";
+  }
+  const cleaned = imgB64.replace(/\s+/g, "").replace(DATA_URL_PREFIX_RE, "");
+  if (!cleaned) {
+    return "";
+  }
+  return createHash("sha256").update(cleaned, "utf8").digest("hex").slice(0, 16);
+}
+
+export function isInvalidDisplayName(displayName: string, groupId: string): boolean {
+  return isForbiddenNickname(displayName, groupId);
+}
+
+function normalizeMentionName(value: string): string {
+  return stripZeroWidth(value || "")
+    .replace(/^@+/, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function hasSelfMentionContradiction(
+  displayName: string,
+  mentions?: readonly string[]
+): boolean {
+  const target = normalizeMentionName(displayName);
+  if (!target || !mentions || mentions.length === 0) {
+    return false;
+  }
+  return mentions.some((mention) => normalizeMentionName(mention) === target);
+}
+
+function applyResolvedName(event: DriverEvent, resolved: string, sig?: string): void {
   event.senderName = resolved;
   if (event.dedupKey.includes("|未知|")) {
     event.dedupKey = event.dedupKey.replace("|未知|", `|${resolved}|`);
+  }
+  if (event.wxidVerified) {
+    return;
+  }
+  if (sig) {
+    if (event.senderKey.startsWith(`${sig}:`)) {
+      event.senderKey = `${sig}:${resolved}`;
+    }
+  } else if (event.senderKey.startsWith(":") || event.senderKey === "") {
+    event.senderKey = `:${resolved}`;
   }
 }
 
@@ -111,8 +159,8 @@ function makeAvatarCacheKey(groupId: string, displayName: string): string {
   return `${groupId}\0${displayName}`;
 }
 
-function makeSigKey(groupId: string, avatarSig: string): string {
-  return `${groupId}\0${avatarSig}`;
+function makeNickKey(groupId: string, stripHash: string): string {
+  return `${groupId}\0${stripHash}`;
 }
 
 /**
@@ -132,8 +180,11 @@ export class OcrWorker {
   private readonly logger: OcrWorkerLogger;
   private readonly avatarSigs = new LruMap<string, string>(AVATAR_SIG_CACHE_MAX);
   private readonly ocrFailed = new LruMap<string, number>(OCR_FAIL_CACHE_MAX);
-  private readonly renameOcrChecked = new LruMap<string, number>(RENAME_OCR_CACHE_MAX);
-  private readonly inflight = new Map<string, Promise<string | null>>();
+  private readonly nickStripCache = new LruMap<string, string>(AVATAR_SIG_CACHE_MAX);
+  private readonly inflight = new Map<
+    string,
+    { promise: Promise<string | null>; persistedSigs: Set<string> }
+  >();
   private readonly pendingTasks = new Set<Promise<void>>();
 
   constructor(opts: OcrWorkerOptions) {
@@ -202,71 +253,160 @@ export class OcrWorker {
   }
 
   private runCoalesced(
-    sigKey: string,
+    key: string,
     task: () => Promise<string | null>
-  ): Promise<string | null> {
-    const existing = this.inflight.get(sigKey);
+  ): { promise: Promise<string | null>; persistedSigs: Set<string> } {
+    const existing = this.inflight.get(key);
     if (existing) {
       return existing;
     }
-    const promise = task().finally(() => {
-      if (this.inflight.get(sigKey) === promise) {
-        this.inflight.delete(sigKey);
+    const entry: { promise: Promise<string | null>; persistedSigs: Set<string> } = {
+      promise: Promise.resolve(null),
+      persistedSigs: new Set<string>()
+    };
+    entry.promise = task().finally(() => {
+      if (this.inflight.get(key) === entry) {
+        this.inflight.delete(key);
       }
     });
-    this.inflight.set(sigKey, promise);
-    return promise;
+    this.inflight.set(key, entry);
+    return entry;
+  }
+
+  private async resolveOcrNameFromStrip(
+    groupId: string,
+    stripHash: string,
+    imgB64: string,
+    nowSec: number
+  ): Promise<{ name: string | null; persistedSigs: Set<string> | null }> {
+    const nickKey = makeNickKey(groupId, stripHash);
+    const memHit = this.nickStripCache.get(nickKey);
+    if (memHit !== undefined) {
+      if (!isInvalidDisplayName(memHit, groupId)) {
+        return { name: memHit, persistedSigs: null };
+      }
+      this.nickStripCache.delete(nickKey);
+    }
+    const dbHit = this.messagesRepo.getNicknameByStripHash?.(groupId, stripHash);
+    if (dbHit && !isInvalidDisplayName(dbHit.displayName, groupId)) {
+      this.nickStripCache.set(nickKey, dbHit.displayName);
+      return { name: dbHit.displayName, persistedSigs: null };
+    }
+    if (!this.config.vision.enabled) {
+      return { name: null, persistedSigs: null };
+    }
+    const lastFail = this.ocrFailed.get(nickKey);
+    if (lastFail !== undefined && nowSec - lastFail < OCR_FAIL_COOLDOWN_SEC) {
+      return { name: null, persistedSigs: null };
+    }
+    const { promise, persistedSigs } = this.runCoalesced(nickKey, async () => {
+      const result = await this.ocrSenderNickname(imgB64, groupId);
+      const doneAt = this.clockSec();
+      if (result && !isInvalidDisplayName(result, groupId)) {
+        this.ocrFailed.delete(nickKey);
+        this.nickStripCache.set(nickKey, result);
+        this.messagesRepo.setNicknameByStripHash?.(groupId, stripHash, result, doneAt);
+        return result;
+      }
+      this.ocrFailed.set(nickKey, doneAt);
+      return null;
+    });
+    const name = await promise;
+    return { name, persistedSigs };
+  }
+
+  private persistOcrIdentity(
+    groupId: string,
+    sig: string,
+    cached: AvatarNicknameRecord | null,
+    validCached: AvatarNicknameRecord | null,
+    ocrName: string,
+    doneAt: number
+  ): void {
+    const cachedIsForbidden = cached !== null && isInvalidDisplayName(cached.displayName, groupId);
+    const shouldForce =
+      validCached !== null &&
+      validCached.displayName !== ocrName &&
+      validCached.source !== "verified";
+    if (shouldForce || cachedIsForbidden) {
+      this.messagesRepo.setAvatarNickname(groupId, sig, ocrName, "ocr", doneAt, true);
+    } else {
+      this.messagesRepo.setAvatarNickname(groupId, sig, ocrName, "ocr", doneAt);
+    }
+    this.messagesRepo.backfillUnknownSender(
+      groupId,
+      sig,
+      ocrName,
+      Math.max(0, doneAt - OCR_BACKFILL_WINDOW_SEC)
+    );
+    this.rememberAvatarSig(groupId, ocrName, sig);
+
+    if (
+      validCached === null ||
+      validCached.displayName === ocrName ||
+      validCached.source === "verified"
+    ) {
+      return;
+    }
+    const oldName = validCached.displayName;
+    const otherOwner = this.messagesRepo.hasOtherAvatarSigWithName?.(groupId, sig, oldName) ?? false;
+    if (otherOwner) {
+      this.logger.info?.(
+        `skipped member rename ${oldName} -> ${ocrName}: another avatar sig owns ${oldName}`
+      );
+      return;
+    }
+    const memories = this.memoryRepo.listCoreMemories?.(groupId, 60, doneAt) ?? [];
+    const roster = MemberRoster.fromMemories(memories);
+    const target = roster.resolveEntry(ocrName);
+    if (target !== null) {
+      const oldLow = stripZeroWidth(oldName).toLowerCase();
+      const targetNames = [target.canonical, target.realName, ...target.wechatNames, ...target.aliases].map(
+        (n) => stripZeroWidth(n).toLowerCase()
+      );
+      if (!targetNames.includes(oldLow)) {
+        this.logger.info?.(
+          `skipped cross-member rename ${oldName} -> ${ocrName}: target member card does not own ${oldName}`
+        );
+        return;
+      }
+    }
+    this.memoryRepo.syncMemberWechatName(groupId, oldName, ocrName, doneAt, "ocr_rename");
+    this.logger.info?.(`member WeChat name updated: ${oldName} -> ${ocrName}`);
   }
 
   async resolveEvent(event: DriverEvent): Promise<void> {
-    const sig = event.avatarSig;
-    if (!sig) {
-      return;
-    }
     const groupId = event.groupId;
-    const sigKey = makeSigKey(groupId, sig);
+    const sig = event.avatarSig || "";
     const nowSec = this.clockSec();
-    const cached = this.messagesRepo.getAvatarNickname(groupId, sig);
 
-    if (event.senderName === "" || event.senderName === "未知") {
-      if (cached) {
-        applyResolvedName(event, cached.displayName);
-        this.rememberAvatarSig(groupId, cached.displayName, sig);
-        return;
-      }
-      if (!event.senderNameImgB64 || !this.config.vision.enabled) {
-        return;
-      }
-      const lastFail = this.ocrFailed.get(sigKey);
-      if (lastFail !== undefined && nowSec - lastFail < OCR_FAIL_COOLDOWN_SEC) {
-        return;
-      }
-      const imgB64 = event.senderNameImgB64;
-      const resolved = await this.runCoalesced(sigKey, async () => {
-        const ocrName = await this.ocrSenderNickname(imgB64, groupId);
-        const doneAt = this.clockSec();
-        if (ocrName) {
-          this.ocrFailed.delete(sigKey);
-          this.messagesRepo.setAvatarNickname(groupId, sig, ocrName, "ocr", doneAt);
-          this.messagesRepo.backfillUnknownSender(
-            groupId,
-            sig,
-            ocrName,
-            Math.max(0, doneAt - OCR_BACKFILL_WINDOW_SEC)
-          );
-        } else {
-          this.ocrFailed.set(sigKey, doneAt);
+    // Step 1: sanitize forbidden incoming sender names when the event carries identity context.
+    const hasIdentityContext =
+      sig.length > 0 ||
+      Boolean(event.senderNameImgB64) ||
+      event.wxidVerified === true ||
+      event.senderKey.startsWith(":");
+    let incomingWasUnknown = event.senderName === "" || event.senderName === "未知";
+    if (hasIdentityContext) {
+      const incomingInvalid = isInvalidDisplayName(event.senderName, groupId);
+      incomingWasUnknown = incomingWasUnknown || incomingInvalid;
+      if (incomingInvalid && event.senderName !== "未知") {
+        event.senderName = "未知";
+        if (!event.wxidVerified) {
+          if (sig && event.senderKey.startsWith(`${sig}:`)) {
+            event.senderKey = `${sig}:未知`;
+          } else if (!sig && event.senderKey.startsWith(":")) {
+            event.senderKey = ":未知";
+          }
         }
-        return ocrName;
-      });
-      if (resolved) {
-        applyResolvedName(event, resolved);
-        this.rememberAvatarSig(groupId, resolved, sig);
       }
-      return;
     }
+    const cached = sig ? this.messagesRepo.getAvatarNickname(groupId, sig) : null;
+    const validCached =
+      cached && !isInvalidDisplayName(cached.displayName, groupId) ? cached : null;
 
-    if (event.wxidVerified) {
+    // Step 2: wxid-verified senders are trusted and persist as verified.
+    if (event.wxidVerified && sig && !incomingWasUnknown) {
       this.messagesRepo.setAvatarNickname(groupId, sig, event.senderName, "verified", nowSec);
       this.messagesRepo.backfillUnknownSender(
         groupId,
@@ -274,74 +414,104 @@ export class OcrWorker {
         event.senderName,
         Math.max(0, nowSec - OCR_BACKFILL_WINDOW_SEC)
       );
-      if (cached && cached.displayName && cached.displayName !== event.senderName) {
+      if (validCached && validCached.displayName && validCached.displayName !== event.senderName) {
         this.memoryRepo.syncMemberWechatName(
           groupId,
-          cached.displayName,
+          validCached.displayName,
           event.senderName,
           nowSec,
           "wxid_verified"
         );
       }
       this.rememberAvatarSig(groupId, event.senderName, sig);
+      if (event.senderNameImgB64) {
+        const stripHash = computeNickStripHash(event.senderNameImgB64);
+        if (stripHash) {
+          this.nickStripCache.set(makeNickKey(groupId, stripHash), event.senderName);
+          this.messagesRepo.setNicknameByStripHash?.(
+            groupId,
+            stripHash,
+            event.senderName,
+            nowSec,
+            true
+          );
+        }
+      }
+      return;
+    }
+    if (event.wxidVerified) {
       return;
     }
 
-    if (cached && cached.displayName !== event.senderName) {
-      const oldName = cached.displayName;
-      const oldSource = cached.source;
-      if (event.senderNameImgB64 && this.config.vision.enabled) {
-        const lastChecked = this.renameOcrChecked.get(sigKey);
-        if (lastChecked === undefined || nowSec - lastChecked >= RENAME_OCR_COOLDOWN_SEC) {
-          this.renameOcrChecked.set(sigKey, nowSec);
-          const imgB64 = event.senderNameImgB64;
-          const ocrName = await this.runCoalesced(sigKey, () =>
-            this.ocrSenderNickname(imgB64, groupId)
-          );
-          if (ocrName && ocrName !== oldName) {
-            const doneAt = this.clockSec();
-            applyResolvedName(event, ocrName);
-            this.rememberAvatarSig(groupId, ocrName, sig);
-            this.messagesRepo.setAvatarNickname(groupId, sig, ocrName, "ocr", doneAt, true);
-            this.messagesRepo.backfillUnknownSender(
-              groupId,
-              sig,
-              ocrName,
-              Math.max(0, doneAt - OCR_BACKFILL_WINDOW_SEC)
-            );
-            this.memoryRepo.syncMemberWechatName(groupId, oldName, ocrName, doneAt, "ocr_rename");
-            this.logger.info?.(`member WeChat name updated: ${oldName} -> ${ocrName}`);
+    // Step 3: authoritative nickname-strip PNG hash + OCR path.
+    if (event.senderNameImgB64) {
+      const stripHash = computeNickStripHash(event.senderNameImgB64);
+      if (stripHash) {
+        const { name: ocrName, persistedSigs } = await this.resolveOcrNameFromStrip(
+          groupId,
+          stripHash,
+          event.senderNameImgB64,
+          nowSec
+        );
+        if (ocrName) {
+          if (hasSelfMentionContradiction(ocrName, event.mentions)) {
+            this.logger.warn(`sender OCR name contradicted self-mention; ignoring`);
+          } else if (
+            validCached !== null &&
+            validCached.source === "verified" &&
+            validCached.displayName !== ocrName &&
+            !hasSelfMentionContradiction(validCached.displayName, event.mentions)
+          ) {
+            applyResolvedName(event, validCached.displayName, sig || undefined);
+            this.rememberAvatarSig(groupId, validCached.displayName, sig);
             return;
-          }
-          if (ocrName === oldName) {
-            event.senderName = oldName;
-            this.rememberAvatarSig(groupId, oldName, sig);
+          } else {
+            const doneAt = this.clockSec();
+            applyResolvedName(event, ocrName, sig || undefined);
+            if (sig && (persistedSigs === null || !persistedSigs.has(sig))) {
+              persistedSigs?.add(sig);
+              this.persistOcrIdentity(groupId, sig, cached, validCached, ocrName, doneAt);
+            }
             return;
           }
         }
       }
-      if (oldSource === "ocr" || oldSource === "verified") {
-        event.senderName = oldName;
-        this.rememberAvatarSig(groupId, oldName, sig);
-      } else {
-        this.messagesRepo.setAvatarNickname(groupId, sig, event.senderName, "preview", nowSec);
-        this.messagesRepo.backfillUnknownSender(
-          groupId,
-          sig,
-          event.senderName,
-          Math.max(0, nowSec - OCR_BACKFILL_WINDOW_SEC)
-        );
-        this.rememberAvatarSig(groupId, event.senderName, sig);
+    }
+
+    // Step 4: fallback resolution from cached rows / incoming preview name.
+    if (!sig) {
+      return;
+    }
+    const cachedContradicts =
+      validCached !== null && hasSelfMentionContradiction(validCached.displayName, event.mentions);
+    if (incomingWasUnknown) {
+      if (validCached && !cachedContradicts) {
+        applyResolvedName(event, validCached.displayName, sig);
+        this.rememberAvatarSig(groupId, validCached.displayName, sig);
       }
       return;
     }
-
-    if (cached && (cached.source === "ocr" || cached.source === "verified")) {
-      event.senderName = cached.displayName;
-      this.rememberAvatarSig(groupId, cached.displayName, sig);
+    if (hasSelfMentionContradiction(event.senderName, event.mentions)) {
+      if (validCached && !cachedContradicts) {
+        applyResolvedName(event, validCached.displayName, sig);
+        this.rememberAvatarSig(groupId, validCached.displayName, sig);
+      } else {
+        event.senderName = "未知";
+      }
       return;
     }
-
+    if (validCached && (validCached.source === "ocr" || validCached.source === "verified")) {
+      if (validCached.displayName !== event.senderName) {
+        applyResolvedName(event, validCached.displayName, sig);
+      }
+      this.rememberAvatarSig(groupId, validCached.displayName, sig);
+      return;
+    }
+    const collides = this.messagesRepo.hasOtherAvatarSigWithName?.(groupId, sig, event.senderName) ?? false;
+    if (collides) {
+      this.logger.warn(`refused preview cache collision for avatar sig`);
+      return;
+    }
     this.messagesRepo.setAvatarNickname(groupId, sig, event.senderName, "preview", nowSec);
     this.messagesRepo.backfillUnknownSender(
       groupId,
