@@ -1,0 +1,34 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic fake-secret fixtures in unit tests only (path AND line regex must both match)"
+condition = "AND"
+paths = ['''^tests/.*\.test\.ts$''']
+regexTarget = "line"
+regexes = [
+  # tests/dreamer.test.ts
+  '''密钥是 sk-1234567890abcdef''',
+  '''使用 Bearer abcdefghij''',
+  # tests/fallback-render.test.ts
+  '''14:00 deepseek sk-1234567890abcdefghijklmnop''',
+  '''^\s*"sk-1234567890"$''',
+  # tests/gateway.test.ts
+  '''open\.feishu\.cn/open-apis/bot/v2/hook/(?:test-secret-token|SUPER_SECRET_123|test-hook|abc)''',
+  # tests/llm-text.test.ts
+  '''sk-proj-(?:1234567890abcdefghijklmnop|999999999999999999999|secret1234567890abcdef)''',
+  '''Bearer eyJhbGciOiJIUzI1NiJ9\.abcdef''',
+  '''^\s*expect\(out\)\.not\.toContain\("eyJhbGciOiJIUzI1NiJ9"\);$''',
+  # tests/mcp-search.test.ts
+  '''Bearer test-bocha-placeholder''',
+  # tests/router-jobs.test.ts
+  '''sk-abcdefghijklmnopqrstuvwx''',
+  # tests/swarm-e2e.test.ts
+  '''partial secret sk-1234567890abcdef123456 deepseek''',
+  # tests/swarm-sandbox.test.ts
+  '''token sk-1234567890''',
+  '''Authorization: "?Bearer (?:short|abcdefgh)''',
+  '''key is sk-abcdef123456''',
+  # tests/t1-agent.test.ts
+  '''sk-proj-abcdefghijklmnop123456''',
+]
