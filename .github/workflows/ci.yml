@@ -108,7 +108,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Audit production dependencies (non-blocking)
         # Upstream sharp and zod advisories are tracked in a separate dependency-upgrade PR.
