@@ -1,0 +1,23 @@
+[Unit]
+Description=WeChat group bot core (TypeScript v2 shadow)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/wechat-group-bot-ts
+Environment=PATH=%h/.local/node/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+EnvironmentFile=-%h/wechat-group-bot/secrets/bot.env
+ExecStart=%h/.local/node/bin/node %h/wechat-group-bot-ts/dist/index.js --config %h/wechat-group-bot-ts/config.shadow.yaml --run
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+MemoryHigh=384M
+MemoryMax=512M
+NoNewPrivileges=true
+# Omit PrivateTmp=true: on Ubuntu 26.04 user systemd it triggers AppArmor unprivileged_userns
+# confinement that blocks AF_UNIX connect() to driver.sock with EACCES.
+
+[Install]
+WantedBy=default.target

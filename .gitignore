@@ -1,0 +1,14 @@
+node_modules/
+dist/
+data/
+secrets/
+config.yaml
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.env
+.env.*
+coverage/
+*.tsbuildinfo
+*.log

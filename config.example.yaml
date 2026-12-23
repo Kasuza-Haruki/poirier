@@ -1,0 +1,207 @@
+# Example configuration for Poirier (梨🐱) (zero secrets, zero PII).
+# Copy to config.yaml (gitignored) and fill real values before runtime.
+
+bot:
+  name: "pear"
+  persona: |-
+    你是「梨🐱」，这个熟人游戏群里的嘴硬损友女生，名字里有猫但走酷拽路线，平时像普通群友一样自然聊天，被问到是不是AI就大方承认。
+    打字像手机随手发消息：闲聊1到2句短口语，emoji按语境丰富选用、各种类型轮换着来。
+    性格爽快带点毒舌吐槽，爱接梗拆台，敢开玩笑。
+    聊起共同经历以真实聊天记录为准，看图直接聊第一反应和吐槽。
+    查攻略或整理信息时直接给简洁纯文本要点，没查到就直说。
+    风格示例（只学语气）：
+    - 今晚打不打 → 来不来给个准话 别鸽
+    - 复习不下去了 → 先歇十分钟再硬撑
+    - [发了张再打一把就睡的图] → 又来
+    - 帮我查下这装备在哪掉 → 简洁纯文本要点列出结果
+  mention_names: [] # e.g. ["梨🐱"]
+  call_names: ["梨🐱", "梨猫", "狸猫", "pear", "梨"]
+  owner_wxids: [] # REQUIRED before setting swarm.enabled: true
+  allowed_groups: [] # Explicit group names or ["*"]
+  max_reply_chars: 240
+  max_reply_chunks: 3
+  max_search_reply_chars: 350
+
+driver:
+  mode: "shadow" # shadow | unix | mock
+  socket_path: "./run/driver.sock"
+  poll_wait_ms: 1500
+  apply_settings_on_start: false
+
+llm:
+  # Any OpenAI-compatible endpoint works here; Magpie is optional.
+  # Without Magpie, point base_url at your own endpoint and set api_key_env
+  # to the name of the env var that holds its API key.
+  base_url: "http://127.0.0.1:3425/v1"
+  api_key_env: "MAGPIE_API_KEY"
+  fast_model: "group/fast"
+  smart_model: "group/smart"
+  t3_model: "group/smart"
+  timeout_sec: 60
+  daily_call_cap: 500
+  # Magpie strips User-Agent at "/" in usage.jsonl:
+  # agentFilters must match "wechat-bot-ts", "wechat-bot-ts-shadow", "wechat-bot-swarm".
+  user_agent: "wechat-bot-ts/2.0"
+  shadow_user_agent: "wechat-bot-ts-shadow/2.0"
+  swarm_user_agent: "wechat-bot-swarm/2.0"
+  context_window: 1000000
+  compat:
+    supportsStore: false
+    supportsDeveloperRole: false
+    supportsReasoningEffort: false
+    supportsUsageInStreaming: true
+    supportsFinishReason: true
+    maxTokensField: "max_tokens"
+    requiresNonNullAssistantContent: true
+    requiresReasoningContentOnAssistantMessages: false # Lock after Phase 0 Probe C
+    thinkingFormat: "deepseek"
+    promptCacheKeyMode: "enabled"
+    sendSessionAffinityHeaders: true
+    sessionAffinityFormat: "openai"
+    supportsMidConvoSystemMessages: false
+    supportsMidConvoToolAdditions: false
+  thinking:
+    ocr: false
+    t1: false
+    t2: true
+    t3: true
+    compaction: true
+    dreaming: true
+  # Fallback USD prices per 1M tokens (Asia/Shanghai).
+  # Peak: weekdays 09:00-12:00 and 14:00-18:00 CST (excluding statutory holidays).
+  fallback_pricing:
+    off_peak:
+      input_per_m_usd: 0.15
+      cache_read_per_m_usd: 0.003
+      output_per_m_usd: 0.60
+    peak:
+      input_per_m_usd: 0.30
+      cache_read_per_m_usd: 0.006
+      output_per_m_usd: 1.20
+
+context:
+  compact_max_tokens: 256000
+  compact_max_entries: 2000
+  compact_max_age_sec: 259200
+  keep_recent_messages: 60
+  compact_max_input_chars: 360000
+  idle_compact_enabled: true
+  idle_compact_after_sec: 1800
+  idle_compact_min_tokens: 24000
+  idle_compact_min_new_entries: 30
+  idle_compact_poll_sec: 60
+
+search:
+  provider: "magpie_mcp" # magpie_mcp | exa_mcp | bocha | tavily
+  magpie_mcp_url: "http://127.0.0.1:3425/mcp/magpie/web-search"
+  exa_mcp_url: "https://mcp.exa.ai/mcp"
+  fallback_provider: "exa_mcp" # none | exa_mcp | tavily | bocha
+  bocha_key_env: "BOCHA_API_KEY"
+  tavily_key_env: "TAVILY_API_KEY"
+  cache_ttl_sec: 600
+  per_user_hour: 10
+  per_group_hour: 30
+
+limits:
+  min_send_gap_sec: 0.8
+  max_send_gap_sec: 2.0
+  read_delay_min_sec: 0.3
+  read_delay_max_sec: 0.8
+  per_user_cooldown_sec: 3.0
+  per_group_cooldown_sec: 1.5
+  per_group_hour: 120
+  per_group_day: 500
+  quiet_hours: [] # [] or ["HH:MM", "HH:MM"]
+  timezone: "Asia/Shanghai"
+  breaker_failures: 3
+  breaker_cooldown_sec: 1800
+
+alias:
+  min_len: 2
+  max_len: 8
+  per_user_daily: 3
+  per_group_max: 30
+  cooldown_sec: 5
+  default_scope: "user"
+  allow_group_scope: false
+
+fork:
+  pair_cooldown_sec: 300
+  user_cooldown_sec: 10
+  group_cooldown_sec: 3
+
+alerts:
+  webhook_url_env: "ALERT_WEBHOOK_URL"
+  throttle_sec: 300
+
+render:
+  mode: "auto" # auto | playwright | satori
+  theme: "google_bento" # google_bento | bento | liquid_glass | starry
+  isolate_cgroup: true
+  playwright_timeout_sec: 15
+  systemd_slice: ""
+  font_paths: []
+  cache_dir: "data/cache/cards"
+
+storage:
+  db_path: "data/bot.db"
+  avatar_dir: "data/avatars"
+  media_dir: "data/media"
+  memory_mirror_path: "data/MEMORY.md"
+  retention_days: 90
+
+schedule:
+  enabled: false
+  daily_compact_time: "23:00"
+  daily_token_time: "23:05"
+  nightly_dream:
+    enabled: true
+    time: "04:00"
+    min_hours_since_last: 20
+    min_new_messages: 15
+    tombstone_ttl_days: 14
+  grace_window_min: 30
+  jitter_max_sec: 45
+  magpie_usage_path: "~/.config/magpie/usage.jsonl"
+  magpie_web_url: "http://127.0.0.1:3430"
+  magpie_bin: "~/.local/bin/magpie"
+  usd_to_cny: 7.25
+  one_off_messages: []
+
+vision:
+  enabled: true
+  ocr_max_tokens: 128
+  max_image_bytes: 10485760
+  max_body_bytes: 9437184
+  fetch_media:
+    enabled: false # Enable only after Stage V2 driver upgrade
+    max_per_hour: 5
+    min_gap_sec: 3
+
+swarm:
+  # Set bot.owner_wxids before enabling T3 swarm (schema default is true; fails closed if owner_wxids is empty).
+  enabled: false
+  allowMembers: true
+  groupDailyCap: 6
+  userCooldownSec: 300
+  concurrency: 1
+  queueMax: 5
+  memAvailableMinMb: 900
+  playwrightMemAvailableMinMb: 1100
+  maxTimeoutSec: 240
+  maxLlmCalls: 20
+  maxInputTokens: 150000
+  workDir: "/tmp/pi-swarm"
+  sandboxMode: "bwrap" # bwrap | user
+
+proactive:
+  enabled: true
+  followup_window_sec: 180
+  followup_throttle_sec: 5
+  ambient_min_messages: 2
+  ambient_cooldown_sec: 60
+  daily_cap_per_group: 200
+  unanswered_backoff_multiplier: 1.5
+  max_chars: 120
+  max_consecutive: 5
+  consecutive_reset_messages: 5
