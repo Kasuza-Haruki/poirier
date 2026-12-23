@@ -15,24 +15,13 @@
 
 ## 架构总览
 
-```mermaid
-flowchart LR
-  Driver["微信驱动<br/>Unix Socket"] <-->|JSON 行协议| Poller["Inbox Poller"]
-  Poller --> Dispatcher["Inbox Dispatcher<br/>4-Lane Router T0/T1/T2/T3"]
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img alt="Poirier (梨🐱) 系统架构总览" src="docs/assets/architecture-light.svg">
+</picture>
 
-  Dispatcher --> T0["T0 确定性插件<br/>主人指令 / 别名 / 记忆 / 帮助"]
-  Dispatcher --> T1["T1 Agent Runner<br/>4-Zone Prefix Cache"]
-  Dispatcher --> T2["T2 深度推理"]
-  Dispatcher --> T3["T3 Swarm 沙箱任务"]
-
-  T1 --> Zones["Zone 0 人设与规则（冻结）<br/>Zone 1 核心记忆快照<br/>Zone 2 对话历史<br/>Zone 3 每轮临时上下文"]
-  T1 <--> Memory["Hybrid Memory<br/>SQLite + 中文分词检索"]
-  Memory --> Dreamer["Nightly Dreamer<br/>夜间记忆整理与遗忘"]
-  Dispatcher --> Proactive["Proactive Interjection<br/>续聊判断 / 围观插话"]
-  Proactive --> T1
-  T1 --> Gateway["Outbound Gateway<br/>限流 / 熔断 / 3 层防泄漏<br/>+ 3 层 Emoji 轮换防复读"]
-  Gateway --> Driver
-```
+消息经外部微信驱动进入持久化收件箱与 4-Lane 路由，T1/T2 依托 4-Zone 前缀缓存与 SQLite 混合记忆推理，T3 在 `bwrap` 沙箱隔离执行，所有回复统一经 Outbound Gateway 限流与净化后出站。
 
 ## 核心特性
 
